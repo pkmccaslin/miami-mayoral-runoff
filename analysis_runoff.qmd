@@ -1,0 +1,336 @@
+---
+title: "analysis_runoff"
+format: html
+---
+
+```{r}
+
+library(sf)
+library(tidyverse)
+library(janitor)
+
+crs <- 26917
+
+```
+
+## Loading precincts geo
+
+```{r}
+
+mdc_precincts <- st_read("data/raw/mdc_precincts_2020.geojson") |> 
+  clean_names() |> 
+  rename(precinct_geo = id) |> 
+  select(precinct_geo) |> 
+  st_transform(crs)
+
+```
+
+
+## Loading and cleaning runoff results
+
+```{r}
+
+runoff_results <- read.csv("data/raw/miami_runoff_25.csv") |> 
+  clean_names() |> 
+  filter(contest == "Miami Mayor") |> 
+  select(candidate_issue, precinct_name, total_votes) |> 
+  mutate(
+    precinct_name = str_extract(precinct_name, "\\d+\\.?\\d*") |> as.integer()
+  ) |> 
+  group_by(precinct_name) |> 
+  mutate(
+    precinct_total = sum(total_votes)
+  ) |> 
+  ungroup() |> 
+  pivot_wider(names_from = candidate_issue, values_from = total_votes) |> 
+  clean_names() |> 
+  mutate(
+    gonzalez = round(100*emilio_t_gonzalez/precinct_total,1),
+    higgins = round(100*eileen_higgins/precinct_total, 1)
+  ) |> 
+  select(-emilio_t_gonzalez, -eileen_higgins)
+  
+```
+
+## Prepping other data for joins
+
+### November election results
+
+```{r}
+# all primary candidates
+candidates <- c("laura_anderson","elijah_john_bowdre","joe_carollo","christian_e_cevallos","alyssa_crocker","k_james_de_santis","alex_diaz_de_la_portilla","emilio_t_gonzalez","michael_a_hepburn","eileen_higgins","ken_russell","june_e_savage","xavier_suarez")
+
+november_results <- read.csv("data/raw/miami_mayor_25.csv") |> 
+  clean_names() |> 
+  # Only want Miami mayor
+  filter(contest == "MIA Mayor") |> 
+  select(candidate_issue, precinct_name, total_votes) |> 
+  # standardize precinct name so its just the number
+  mutate(
+    precinct_name = str_extract(precinct_name, "\\d+\\.?\\d*") |> as.integer()
+  ) |> 
+  # calculate total votes in each precinct
+  group_by(precinct_name) |> 
+  mutate(
+    precinct_total = sum(total_votes)
+  ) |> 
+  ungroup() |> 
+  # pivot so each candidate gets a column that logs their vote tally
+  pivot_wider(names_from = candidate_issue, values_from = total_votes) |> 
+  clean_names() |> 
+  # find the largest value for each row and input that into the winner column. candidates is all 13 candidates
+  rowwise() %>%
+  mutate(winner = paste0(candidates[c_across(all_of(candidates)) == max(c_across(all_of(candidates)))],
+    collapse = " and "),
+    # stylizing the names
+    winner = case_when(
+      winner == "eileen_higgins" ~ "Higgins",
+      winner == "ken_russell" ~ "Russell",
+      winner == "joe_carollo" ~ "Carollo",
+      winner == "emilio_t_gonzalez" ~ "Gonzalez",
+      winner == "alex_diaz_de_la_portilla" ~ "Diaz de la Portilla",
+      precinct_total == 0 ~ "None",
+      str_detect(winner, "and") ~ "None",
+    )
+  ) |> 
+  select(precinct_name, winner)
+
+```
+
+### Race
+
+```{r}
+
+# load census tables for white (non-hispanic), black (non-hispanic) and latino (all races) groups
+
+white <- get_acs(
+  geography = "block group",
+  variables = c(white = "B03002_003"),
+  state = "FL",
+  county = "Miami-Dade",
+  geometry = TRUE,
+  year = 2023
+) |> 
+  st_transform(crs)
+
+black <- get_acs(
+  geography = "block group",
+  variables = c(black = "B03002_004"),
+  state = "FL",
+  county = "Miami-Dade",
+  geometry = TRUE,
+  year = 2023
+) |> 
+  st_transform(crs)
+
+latino <- get_acs(
+  geography = "block group",
+  variables = c(latino = "B03002_012"),
+  state = "FL",
+  county = "Miami-Dade",
+  geometry = TRUE,
+  year = 2023
+) |> 
+  st_transform(crs)
+
+# for weights
+
+pop_23 <- get_acs(
+  geography = "block group",
+  variables = "B01001_001",
+  state = "FL",
+  county = "Miami-Dade",
+  geometry = TRUE,
+  year = 2023
+) |> 
+  st_transform(crs)
+
+# interpolates white block groups into mdc_precincts using 2023 population as weights
+# extensive=TRUE means you're interpolating a count
+
+mdc_white <- interpolate_pw(
+  from = white,
+  to = mdc_precincts,
+  to_id = "precinct_geo",
+  weights = pop_23,
+  weight_column = "estimate",
+  extensive = TRUE
+) |> 
+  rename(white = estimate) |> 
+  select(-moe) 
+
+mdc_latino <- interpolate_pw(
+    from = latino,
+  to = mdc_precincts,
+  to_id = "precinct_geo",
+  weights = pop_23,
+  weight_column = "estimate",
+  extensive = TRUE
+  ) |> 
+  rename(latino = estimate) |> 
+  select(-moe) 
+
+mdc_black <- interpolate_pw(
+    from = black,
+  to = mdc_precincts,
+  to_id = "precinct_geo",
+  weights = pop_23,
+  weight_column = "estimate",
+  extensive = TRUE
+  ) |> 
+  rename(black = estimate) |> 
+  select(-moe)
+
+# join all together
+
+races <- c("black","white","latino")
+
+mdc_race <- mdc_precincts |> 
+  left_join(mdc_white |> st_drop_geometry(), by = "precinct_geo") |> 
+  left_join(mdc_black |> st_drop_geometry(), by = "precinct_geo") |> 
+  left_join(mdc_latino |> st_drop_geometry(), by = "precinct_geo") |> 
+  rowwise() |> 
+  mutate(race = paste0(races[c_across(all_of(races)) == max(c_across(all_of(races)))],
+    collapse = " and "),
+    race = case_when(
+      str_detect(race, "NA") ~ "?",
+      TRUE ~ race
+    )) |> 
+  select(precinct_geo, race) |>
+  st_drop_geometry()
+  
+  
+```
+
+
+### Number of immigrants
+
+```{r}
+
+immigrants <- get_acs(
+  geography = "tract",
+  variables = c("B05003_005","B05003_010","B05003_016","B05003_021"),
+  state = "FL",
+  county = "Miami-Dade",
+  geometry = TRUE,
+  year = 2023
+) |> 
+  st_transform(crs) |> 
+  group_by(GEOID, NAME) |> 
+  summarize(
+    immigrants_total = sum(estimate, na.rm = TRUE), 
+    geometry = first(geometry),
+    .groups = "drop"
+  ) |> 
+  st_as_sf()
+
+mdc_pop <- interpolate_pw(
+  from = pop_23,
+  to = mdc_precincts,
+  to_id = "precinct_geo",
+  weights = pop_23,
+  weight_column = "estimate",
+  extensive = TRUE
+) |> 
+  rename(pop = estimate) |> 
+  select(-moe) |> 
+  st_transform(crs)
+
+mdc_immigrants <- interpolate_pw(
+  from = immigrants,
+  to = mdc_precincts,
+  to_id = "precinct_geo",
+  weights = pop_23,
+  weight_column = "estimate",
+  extensive = TRUE
+) |> 
+  rename(immigrants = immigrants_total) |> 
+  left_join(
+  mdc_pop |> st_drop_geometry(), by = "precinct_geo"
+) |> 
+  mutate(immigrant_prop = ifelse(is.na(immigrants), "?",round(100*immigrants/pop,1))) |> 
+  select(precinct_geo, immigrant_prop) |> 
+  st_drop_geometry()
+
+```
+
+## Join
+
+```{r}
+
+mdc_outline <- st_read("data/raw/mdc_outline.geojson") |> 
+  filter(LAND == "Y") |> 
+  st_transform(crs) |> 
+  select(geometry)
+  
+
+city_precincts <- left_join(runoff_results |> rename(precinct_geo = precinct_name),
+                            mdc_precincts,
+                            by = "precinct_geo") |> 
+    left_join(november_results |> rename(precinct_geo = precinct_name), by = "precinct_geo") |>
+  left_join(mdc_race, by = "precinct_geo") |> 
+  left_join(mdc_immigrants, by = "precinct_geo") |> 
+  st_as_sf() |>
+  st_intersection(mdc_outline) |> 
+  mutate(
+    runoff_winner = case_when(
+      higgins > gonzalez ~ "Higgins",
+      gonzalez > higgins ~ "Gonzalez",
+      TRUE ~ "None"
+    ),
+    color_key = case_when(
+    runoff_winner == "Higgins" & higgins < 55 ~ "blue 1",
+    runoff_winner == "Higgins" & higgins >= 55 & higgins < 65  ~ "blue 2",
+    runoff_winner == "Higgins" & higgins >= 65 & higgins < 75  ~ "blue 2",
+    runoff_winner == "Higgins" & higgins >= 75  ~ "blue 4",
+    runoff_winner == "Gonzalez" & gonzalez < 55 ~ "red 1",
+    runoff_winner == "Gonzalez" & gonzalez >= 55 & gonzalez < 65  ~ "red 2",
+    runoff_winner == "Gonzalez" & gonzalez >= 65 & gonzalez < 75  ~ "red 2",
+    runoff_winner == "Gonzalez" & gonzalez >= 75  ~ "red 4",
+    runoff_winner == "None" ~ "grey"
+  ))
+
+```
+
+## Write
+
+```{r}
+
+st_write(city_precincts |> st_transform(4326),"data/clean/runoff_precincts.geojson")
+
+```
+
+## Topline analysis
+
+```{r}
+
+#citywide
+
+runoff_results <- read.csv("data/raw/miami_runoff_25.csv") |> 
+  clean_names() |> 
+  filter(contest == "Miami Mayor") |> 
+  select(candidate_issue, precinct_name, total_votes) |> 
+  mutate(
+    precinct_name = str_extract(precinct_name, "\\d+\\.?\\d*") |> as.integer()
+  ) |> 
+  group_by(precinct_name) |> 
+  mutate(
+    precinct_total = sum(total_votes)
+  ) |> 
+  ungroup() |> 
+  pivot_wider(names_from = candidate_issue, values_from = total_votes) |> 
+  clean_names() |> 
+  summarize(
+    gonzalez = sum(emilio_t_gonzalez),
+    higgins = sum(eileen_higgins),
+    total = sum(precinct_total)
+  )
+|> 
+  mutate(
+    gonzalez = round(100*emilio_t_gonzalez/precinct_total,1),
+    higgins = round(100*eileen_higgins/precinct_total, 1)
+  ) |> 
+  select(-emilio_t_gonzalez, -eileen_higgins)
+
+```
+
